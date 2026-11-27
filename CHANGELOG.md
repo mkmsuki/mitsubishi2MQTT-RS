@@ -27,6 +27,15 @@
 - **XSS & Log MIME type (`CWE-79`):** Added `htmlEscape()` for user-controlled values rendered into HTML and changed `/api/logs` to `text/plain; charset=utf-8`.
 - **SoftAP & MQTT bounds (`CWE-319`, `CWE-121`):** Used `login_password` or `ap_pwd` (8–63 chars) for fallback SoftAP, bounded `mqttCallback()` payload buffer to 512 bytes, and restricted `custom/send` to `_debugMode` with a fixed 128-byte buffer.
 
+### Stability & 24/7 Reliability Fixes
+- **ESP32-S3 Button ISR (`InterruptBTN` / `handleButton`):** Removed non-IRAM `Log.ln()` calls from `IRAM_ATTR InterruptBTN()`, replaced blind edge toggling (`!btnPressed`) with actual `digitalRead(BTN_1) == LOW` state checks to prevent phantom factory resets, fixed `hp.getPowerSetting()` `strcmp()` comparison, and cleared `btnAction` before acting.
+- **MQTT Reconnect & Buffer:** Increased `PubSubClient` packet buffer to `512` bytes, set `3s` socket timeout, replaced blocking 6-attempt reconnect loop with non-blocking single-attempt reconnects with WDT resets, and fixed permanent MQTT deadlock when broker returns `state() > MQTT_CONNECTED` on restart.
+- **`.rodata` Panic Fix:** Replaced `strcat((char *)"...", topic)` in `mqttCallback()` unknown-topic handler with safe `String` concatenation.
+- **49.7-Day `millis()` Rollover & DHCP Timeout:** Replaced deadline-addition checks (`millis() > start + interval`) with rollover-safe subtraction (`millis() - start >= interval`) for Wi-Fi, HVAC exponential backoff, MQTT retries, and session timeouts; added a 15-second timeout to DHCP IP acquisition in `connectWifi()`.
+- **Captive Portal Auth:** Registered tracked headers (`Cookie`, `Origin`) and `/login` route in `initCaptivePortal()`, and enforced `checkLogin()` on `handleInitSetup()`.
+- **JSON Pools, Energy Reset & Logger:** Enlarged `rootInfo` (`512`), `updateUnitSettings()` (`64`), and `hpPacketDebug()` (`256`); fixed `calculateEnergy()` saving after an Energy Reset (`fabsf`) and sub-second truncation; optimized `Logging::getLogs()` with `reserve()` and null-termination.
+- **Automated Stability Tests:** Added `test/test_stability_host.cpp` compiled with AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`) in CI.
+
 ### Build & CI
 - Standardized `bblanchon/ArduinoJson @^6.21.5` in `platformio.ini`.
 - Made `bin release/merge_command.sh` portable (no hardcoded local paths).
