@@ -182,7 +182,7 @@ const char html_page_wifi[] PROGMEM =
             "</p>"
             "<p><b>_TXT_WIFI_OTAP_</b>"
                 "<br/>"
-                "<input id='otapwd' "
+                "<input id='otapwd' type='password' "
                 "autocomplete='off' autocorrect='off' autocapitalize='off' spellcheck='false' "
                 "name='otapwd' placeholder=' ' value='_OTA_PWD_'>"
             "</p>"

@@ -41,8 +41,8 @@ const char html_menu_root[] PROGMEM = R"====(
     </form>
 </div>
 <div>
-    <form>
-        <button type='submit' name='REBOOT' class='button bred'>_TXT_REBOOT_</button>
+    <form action='/' method='post'>
+        <button type='submit' name='REBOOT' value='1' class='button bred'>_TXT_REBOOT_</button>
     </form>
 </div>
 <div id="logout" style="display:none">
@@ -83,8 +83,8 @@ const char html_menu_setup[] PROGMEM = R"====(
     </form>
 </p>
 <p>
-    <form onsubmit="return confirm(' _TXT_RESETCONFIRM_ ');">
-        <button type='submit' name='RESET' class='button bred'>_TXT_RESET_</button>
+    <form action='/setup' method='post' onsubmit="return confirm(' _TXT_RESETCONFIRM_ ');">
+        <button type='submit' name='RESET' value='1' class='button bred'>_TXT_RESET_</button>
     </form>
 </p>
 <p>

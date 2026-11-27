@@ -118,8 +118,18 @@ bool previousCMDisPower = true;
 StaticJsonDocument<JSON_OBJECT_SIZE(14)> rootInfo;
 // StaticJsonDocument<256>  rootInfo;
 
-// Web OTA
+// Web OTA & Security
 int uploaderror = 0;
+bool ota_enabled = false;
+const char *PASSWORD_MASK = "********";
+String session_token = "";
+unsigned long session_last_seen_ms = 0;
+const uint32_t SESSION_TIMEOUT_MS = 3600000UL;
+
+String htmlEscape(const String &raw);
+bool checkSameOrigin();
+String generateSessionToken();
+bool constantTimeEquals(const String &a, const String &b);
 
 // Prototypes
 void wifiFactoryReset();
@@ -391,47 +401,135 @@ void wifiFactoryReset()
   digitalWrite(LED_ACT, !state);     // set pin to the opposite state
   }*/
 
+bool readJsonFileSingle(const String &path, JsonDocument &doc)
+{
+  if (!SPIFFS.exists(path))
+  {
+    return false;
+  }
+  File configFile = SPIFFS.open(path, "r");
+  if (!configFile)
+  {
+    return false;
+  }
+  size_t size = configFile.size();
+  if (size == 0 || size > 2048)
+  {
+    configFile.close();
+    return false;
+  }
+
+  std::unique_ptr<char[]> buf(new char[size + 1]);
+  size_t bytesRead = configFile.readBytes(buf.get(), size);
+  configFile.close();
+  if (bytesRead != size)
+  {
+    return false;
+  }
+  buf[size] = '\0';
+
+  DeserializationError err = deserializeJson(doc, buf.get(), size);
+  if (err || doc.overflowed())
+  {
+    return false;
+  }
+  return true;
+}
+
+bool saveJsonAtomic(const char *path, const JsonDocument &doc)
+{
+  if (doc.overflowed())
+  {
+    Log.ln(TAG, "Refused to save overflowed JSON: " + String(path));
+    return false;
+  }
+  String targetPath = String(path);
+  String tmpPath = targetPath + ".tmp";
+  String bakPath = targetPath + ".bak";
+
+  if (SPIFFS.exists(tmpPath))
+  {
+    SPIFFS.remove(tmpPath);
+  }
+  File f = SPIFFS.open(tmpPath, "w");
+  if (!f)
+  {
+    Log.ln(TAG, "Failed to open temp file for writing: " + tmpPath);
+    return false;
+  }
+  size_t written = serializeJson(doc, f);
+  f.flush();
+  f.close();
+  if (written == 0)
+  {
+    SPIFFS.remove(tmpPath);
+    return false;
+  }
+
+  if (SPIFFS.exists(targetPath))
+  {
+    if (SPIFFS.exists(bakPath))
+    {
+      SPIFFS.remove(bakPath);
+    }
+    SPIFFS.rename(targetPath, bakPath);
+  }
+  if (!SPIFFS.rename(tmpPath, targetPath))
+  {
+    if (SPIFFS.exists(bakPath) && !SPIFFS.exists(targetPath))
+    {
+      SPIFFS.rename(bakPath, targetPath);
+    }
+    return false;
+  }
+  return true;
+}
+
+bool loadJsonWithBackup(const char *path, JsonDocument &doc)
+{
+  String targetPath = String(path);
+  if (readJsonFileSingle(targetPath, doc))
+  {
+    return true;
+  }
+  doc.clear();
+  String bakPath = targetPath + ".bak";
+  if (readJsonFileSingle(bakPath, doc))
+  {
+    Log.ln(TAG, "Restored config from backup: " + bakPath);
+    saveJsonAtomic(path, doc);
+    return true;
+  }
+  return false;
+}
+
 bool loadWifi()
 {
   ap_ssid = "";
   ap_pwd = "";
-  if (!SPIFFS.exists(wifi_conf))
+  ota_pwd = "";
+  DynamicJsonDocument doc(512);
+  if (!loadJsonWithBackup(wifi_conf, doc))
   {
-    // Serial.println(F("Wifi config file not exist!"));
     return false;
   }
-  File configFile = SPIFFS.open(wifi_conf, "r");
-  if (!configFile)
+  if (doc.containsKey("hostname") && !doc["hostname"].isNull())
   {
-    // Serial.println(F("Failed to open wifi config file"));
-    return false;
+    hostname = doc["hostname"].as<String>();
   }
-  size_t size = configFile.size();
-  if (size > 1024)
+  if (doc.containsKey("ap_ssid") && !doc["ap_ssid"].isNull())
   {
-    // Serial.println(F("Wifi config file size is too large"));
-    return false;
+    ap_ssid = doc["ap_ssid"].as<String>();
   }
-
-  // Allocate a buffer to store contents of the file.
-  std::unique_ptr<char[]> buf(new char[size]);
-  configFile.readBytes(buf.get(), size);
-  const size_t capacity = JSON_OBJECT_SIZE(4) + 130;
-  DynamicJsonDocument doc(capacity);
-  deserializeJson(doc, buf.get());
-  hostname = doc["hostname"].as<String>();
-  ap_ssid = doc["ap_ssid"].as<String>();
-  ap_pwd = doc["ap_pwd"].as<String>();
-  // prevent ota password is "null" if not exist key
-  if (doc.containsKey("ota_pwd"))
+  if (doc.containsKey("ap_pwd") && !doc["ap_pwd"].isNull())
+  {
+    ap_pwd = doc["ap_pwd"].as<String>();
+  }
+  if (doc.containsKey("ota_pwd") && !doc["ota_pwd"].isNull())
   {
     ota_pwd = doc["ota_pwd"].as<String>();
   }
-  else
-  {
-    ota_pwd = "";
-  }
-  return true;
+  return ap_ssid.length() > 0;
 }
 
 void playBeep(Buzzer_preset buzzer_p)
@@ -471,9 +569,7 @@ void playBeep(Buzzer_preset buzzer_p)
 void saveMqtt(String mqttFn, String mqttHost, String mqttPort, String mqttUser,
               String mqttPwd, String mqttTopic)
 {
-
-  const size_t capacity = JSON_OBJECT_SIZE(6) + 400;
-  DynamicJsonDocument doc(capacity);
+  DynamicJsonDocument doc(768);
   // if mqtt port is empty, we use default port
   if (mqttPort[0] == '\0')
     mqttPort = "1883";
@@ -483,37 +579,31 @@ void saveMqtt(String mqttFn, String mqttHost, String mqttPort, String mqttUser,
   doc["mqtt_user"] = mqttUser;
   doc["mqtt_pwd"] = mqttPwd;
   doc["mqtt_topic"] = mqttTopic;
-  File configFile = SPIFFS.open(mqtt_conf, "w");
-  if (!configFile)
-  {
-    // Serial.println(F("Failed to open config file for writing"));
-  }
-  serializeJson(doc, configFile);
-  configFile.close();
+  saveJsonAtomic(mqtt_conf, doc);
 }
 
 void saveUnit(String tempUnit, String supportMode, String updateInterval, String loginPassword, String minTemp, String maxTemp, String tempStep, String beep, String ledEnabled)
 {
-  StaticJsonDocument<128> doc;
+  DynamicJsonDocument doc(512);
   // if temp unit is empty, we use default celcius
   if (tempUnit.isEmpty())
     tempUnit = "cel";
   doc["unit_tempUnit"] = tempUnit;
   // if minTemp is empty, we use default 16
   if (minTemp.isEmpty())
-    minTemp = 16;
+    minTemp = "16";
   doc["min_temp"] = minTemp;
   // if maxTemp is empty, we use default 31
   if (maxTemp.isEmpty())
-    maxTemp = 31;
+    maxTemp = "31";
   doc["max_temp"] = maxTemp;
   // if tempStep is empty, we use default 1
   if (tempStep.isEmpty())
-    tempStep = 1;
+    tempStep = "1";
   doc["temp_step"] = tempStep;
   // if updateInterval is empty, we use default 15
   if (updateInterval.isEmpty())
-    updateInterval = 15;
+    updateInterval = "15";
   doc["update_int"] = updateInterval;
   // if support mode is empty, we use default all mode
   if (supportMode.isEmpty())
@@ -530,64 +620,34 @@ void saveUnit(String tempUnit, String supportMode, String updateInterval, String
   doc["ledEnabled"] = ledEnabled;
 
   doc["login_password"] = loginPassword;
-  File configFile = SPIFFS.open(unit_conf, "w");
-  if (!configFile)
-  {
-    // Serial.println(F("Failed to open config file for writing"));
-  }
-  serializeJson(doc, configFile);
-  configFile.close();
+  saveJsonAtomic(unit_conf, doc);
 }
 
 void saveWifi(String apSsid, String apPwd, String hostName, String otaPwd)
 {
-  const size_t capacity = JSON_OBJECT_SIZE(4) + 130;
-  DynamicJsonDocument doc(capacity);
+  DynamicJsonDocument doc(512);
   doc["ap_ssid"] = apSsid;
   doc["ap_pwd"] = apPwd;
   doc["hostname"] = hostName;
   doc["ota_pwd"] = otaPwd;
-  File configFile = SPIFFS.open(wifi_conf, "w");
-  if (!configFile)
-  {
-    // Serial.println(F("Failed to open wifi file for writing"));
-  }
-  serializeJson(doc, configFile);
-  delay(10);
-  configFile.close();
+  saveJsonAtomic(wifi_conf, doc);
 }
 
 void saveEnergy(float cur_energy)
 {
-  const size_t capacity = JSON_OBJECT_SIZE(1);
-  DynamicJsonDocument doc(capacity);
+  StaticJsonDocument<128> doc;
   doc["cur_energy"] = cur_energy;
-  File energyFile = SPIFFS.open(energy_file, "w");
-  if (!energyFile)
-  {
-    Serial.println(F("Failed to save energy file for writing"));
-  }
-  serializeJson(doc, energyFile);
-  delay(10);
-  energyFile.close();
+  saveJsonAtomic(energy_file, doc);
 }
 
 void saveOthers(String haa, String haat, String availability_report, String debug)
 {
-  const size_t capacity = JSON_OBJECT_SIZE(4) + 130;
-  DynamicJsonDocument doc(capacity);
+  DynamicJsonDocument doc(512);
   doc["haa"] = haa;
   doc["haat"] = haat;
   doc["avail_report"] = availability_report;
   doc["debug"] = debug;
-  File configFile = SPIFFS.open(others_conf, "w");
-  if (!configFile)
-  {
-    // Serial.println(F("Failed to open wifi file for writing"));
-  }
-  serializeJson(doc, configFile);
-  delay(10);
-  configFile.close();
+  saveJsonAtomic(others_conf, doc);
 }
 
 void saveUnitFeedback(bool beepEnabled, bool ledEnabled){
@@ -614,15 +674,16 @@ void initMqtt()
   mqttConnect();
 }
 
-// Enable OTA only when connected as a client.
+// Enable OTA only when connected as a client and an OTA password is configured.
 void initOTA()
 {
-  // write_log("Start OTA Listener");
-  ArduinoOTA.setHostname(hostname.c_str());
-  if (ota_pwd.length() > 0)
+  if (ota_pwd.length() == 0)
   {
-    ArduinoOTA.setPassword(ota_pwd.c_str());
+    ota_enabled = false;
+    return;
   }
+  ArduinoOTA.setHostname(hostname.c_str());
+  ArduinoOTA.setPassword(ota_pwd.c_str());
   ArduinoOTA.onStart([]()
                      {
                        // write_log("Start");
@@ -638,99 +699,55 @@ void initOTA()
   ArduinoOTA.onError([](ota_error_t error)
                      {
                        //    write_log("Error[%u]: ", error);
-                       // if (error == OTA_AUTH_ERROR) Serial.println(F("Auth Failed"));
-                       // else if (error == OTA_BEGIN_ERROR) Serial.println(F("Begin Failed"));
-                       // else if (error == OTA_CONNECT_ERROR) Serial.println(F("Connect Failed"));
-                       // else if (error == OTA_RECEIVE_ERROR) Serial.println(F("Receive Failed"));
-                       // else if (error == OTA_END_ERROR) Serial.println(F("End Failed"));
                      });
   ArduinoOTA.begin();
+  ota_enabled = true;
 }
 
 bool loadMqtt()
 {
-  if (!SPIFFS.exists(mqtt_conf))
+  DynamicJsonDocument doc(768);
+  if (!loadJsonWithBackup(mqtt_conf, doc))
   {
-    // Serial.println(F("MQTT config file not exist!"));
     return false;
   }
-  // write_log("Loading MQTT configuration");
-  File configFile = SPIFFS.open(mqtt_conf, "r");
-  if (!configFile)
-  {
-    // write_log("Failed to open MQTT config file");
-    return false;
-  }
+  mqtt_fn = doc["mqtt_fn"] | "";
+  mqtt_server = doc["mqtt_host"] | "";
+  mqtt_port = doc["mqtt_port"] | "1883";
+  mqtt_username = doc["mqtt_user"] | "";
+  mqtt_password = doc["mqtt_pwd"] | "";
+  mqtt_topic = doc["mqtt_topic"] | "mitsubishi2mqtt";
 
-  size_t size = configFile.size();
-  if (size > 1024)
-  {
-    // write_log("Config file size is too large");
-    return false;
-  }
-  std::unique_ptr<char[]> buf(new char[size]);
-
-  configFile.readBytes(buf.get(), size);
-  const size_t capacity = JSON_OBJECT_SIZE(6) + 400;
-  DynamicJsonDocument doc(capacity);
-  deserializeJson(doc, buf.get());
-  mqtt_fn = doc["mqtt_fn"].as<String>();
-  mqtt_server = doc["mqtt_host"].as<String>();
-  mqtt_port = doc["mqtt_port"].as<String>();
-  mqtt_username = doc["mqtt_user"].as<String>();
-  mqtt_password = doc["mqtt_pwd"].as<String>();
-  mqtt_topic = doc["mqtt_topic"].as<String>();
-
-  // write_log("=== START DEBUG MQTT ===");
-  // write_log("Friendly Name" + mqtt_fn);
-  // write_log("IP Server " + mqtt_server);
-  // write_log("IP Port " + mqtt_port);
-  // write_log("Username " + mqtt_username);
-  // write_log("Password " + mqtt_password);
-  // write_log("Topic " + mqtt_topic);
-  // write_log("=== END DEBUG MQTT ===");
-
-  mqtt_config = true;
+  mqtt_config = mqtt_server.length() > 0;
   return true;
 }
 
 bool loadUnit()
 {
-  if (!SPIFFS.exists(unit_conf))
-  {
-    // Serial.println(F("Unit config file not exist!"));
-    return false;
-  }
-  File configFile = SPIFFS.open(unit_conf, "r");
-  if (!configFile)
+  DynamicJsonDocument doc(512);
+  if (!loadJsonWithBackup(unit_conf, doc))
   {
     return false;
   }
-
-  size_t size = configFile.size();
-  if (size > 1024)
-  {
-    return false;
-  }
-  std::unique_ptr<char[]> buf(new char[size]);
-
-  configFile.readBytes(buf.get(), size);
-  StaticJsonDocument<256> doc;
-  deserializeJson(doc, buf.get());
   // unit
-  String unit_tempUnit = doc["unit_tempUnit"].as<String>();
+  String unit_tempUnit = doc["unit_tempUnit"] | "cel";
   if (unit_tempUnit == "fah")
     useFahrenheit = true;
-  min_temp = doc["min_temp"].as<uint8_t>();
-  max_temp = doc["max_temp"].as<uint8_t>();
-  temp_step = doc["temp_step"].as<String>();
-  update_int = doc["update_int"].as<uint8_t>() * 1000;
+  min_temp = doc["min_temp"] | 16;
+  max_temp = doc["max_temp"] | 31;
+  temp_step = doc.containsKey("temp_step") && !doc["temp_step"].isNull() ? doc["temp_step"].as<String>() : "1";
+  uint32_t intervalSec = doc["update_int"] | 15;
+  if (intervalSec < 5 || intervalSec > 3600)
+  {
+    intervalSec = 15;
+  }
+  update_int = intervalSec * 1000UL;
   // mode
-  String supportMode = doc["support_mode"].as<String>();
+  String supportMode = doc["support_mode"] | "all";
   if (supportMode == "nht")
     supportHeatMode = false;
   // prevent login password is "null" if not exist key
-  if (doc.containsKey("login_password"))
+  if (doc.containsKey("login_password") && !doc["login_password"].isNull())
   {
     login_password = doc["login_password"].as<String>();
   }
@@ -738,75 +755,44 @@ bool loadUnit()
   {
     login_password = "";
   }
-  String beepStr = doc["beep"].as<String>();
+  String beepStr = doc.containsKey("beep") && !doc["beep"].isNull() ? doc["beep"].as<String>() : "1";
   beep = beepStr == "1";
 
-  String ledEnabledStr = doc["ledEnabled"].as<String>();
+  String ledEnabledStr = doc.containsKey("ledEnabled") && !doc["ledEnabled"].isNull() ? doc["ledEnabled"].as<String>() : "1";
   ledEnabled = ledEnabledStr == "1";
   return true;
 }
 
 bool loadEnergy()
 {
-  if (!SPIFFS.exists(energy_file))
-  {
-    // Serial.println(F("Energy storage file not exist!"));
-    return false;
-  }
-  File energyFile = SPIFFS.open(energy_file, "r");
-  if (!energyFile)
+  StaticJsonDocument<128> doc;
+  if (!loadJsonWithBackup(energy_file, doc))
   {
     return false;
   }
-
-  size_t size = energyFile.size();
-  if (size > 1024)
-  {
-    return false;
-  }
-  std::unique_ptr<char[]> buf(new char[size]);
-
-  energyFile.readBytes(buf.get(), size);
-  const size_t capacity = JSON_OBJECT_SIZE(1);
-  DynamicJsonDocument doc(capacity);
-  deserializeJson(doc, buf.get());
   // energy
-  energy = doc["cur_energy"].as<float>();
+  energy = doc["cur_energy"] | 0.0f;
   return true;
 }
 
 bool loadOthers()
 {
-  if (!SPIFFS.exists(others_conf))
-  {
-    // Serial.println(F("Others config file not exist!"));
-    return false;
-  }
-  File configFile = SPIFFS.open(others_conf, "r");
-  if (!configFile)
+  DynamicJsonDocument doc(512);
+  if (!loadJsonWithBackup(others_conf, doc))
   {
     return false;
   }
-
-  size_t size = configFile.size();
-  if (size > 1024)
-  {
-    return false;
-  }
-  std::unique_ptr<char[]> buf(new char[size]);
-
-  configFile.readBytes(buf.get(), size);
-  const size_t capacity = JSON_OBJECT_SIZE(3) + 200;
-  DynamicJsonDocument doc(capacity);
-  deserializeJson(doc, buf.get());
   // unit
-  String unit_tempUnit = doc["unit_tempUnit"].as<String>();
+  String unit_tempUnit = doc["unit_tempUnit"] | "cel";
   if (unit_tempUnit == "fah")
     useFahrenheit = true;
-  others_haa_topic = doc["haat"].as<String>();
-  String avail_report = doc["avail_report"].as<String>();
-  String haa = doc["haa"].as<String>();
-  String debug = doc["debug"].as<String>();
+  if (doc.containsKey("haat") && !doc["haat"].isNull())
+  {
+    others_haa_topic = doc["haat"].as<String>();
+  }
+  String avail_report = doc["avail_report"] | "";
+  String haa = doc["haa"] | "";
+  String debug = doc["debug"] | "";
 
   if (strcmp(haa.c_str(), "OFF") == 0)
   {
@@ -858,10 +844,15 @@ boolean initWifi()
   wifi_timeout = millis() + WIFI_RETRY_INTERVAL_MS;
   WiFi.persistent(false); // fix crash esp32 https://github.com/espressif/arduino-esp32/issues/2025
   WiFi.softAPConfig(apIP, apIP, netMsk);
-  if (!connectWifiSuccess and login_password != "")
+  if (!connectWifiSuccess && login_password.length() >= 8 && login_password.length() <= 63)
   {
     // Set AP password when falling back to AP on fail
     WiFi.softAP(hostname.c_str(), login_password.c_str());
+  }
+  else if (!connectWifiSuccess && ap_pwd.length() >= 8 && ap_pwd.length() <= 63)
+  {
+    // Fallback to configured Wi-Fi PSK so AP is never left open when router drops
+    WiFi.softAP(hostname.c_str(), ap_pwd.c_str());
   }
   else
   {
@@ -882,7 +873,7 @@ void sendWrappedHTML(String content)
   String headerContent = FPSTR(html_common_header);
   String footerContent = FPSTR(html_common_footer);
   String toSend = headerContent + content + footerContent;
-  toSend.replace(F("_UNIT_NAME_"), hostname);
+  toSend.replace(F("_UNIT_NAME_"), htmlEscape(hostname));
   toSend.replace(F("_VERSION_"), m2mqtt_version);
   server.send(200, F("text/html"), toSend);
 }
@@ -904,13 +895,15 @@ void handleNotFound()
 
 void handleSaveWifi()
 {
-  if (!checkLogin())
+  if (!checkLogin() || !checkSameOrigin())
     return;
 
   // Serial.println(F("Saving wifi config"));
   if (server.method() == HTTP_POST)
   {
-    saveWifi(server.arg("ssid"), server.arg("psk"), server.arg("hn"), server.arg("otapwd"));
+    String newPsk = server.arg("psk") == PASSWORD_MASK ? ap_pwd : server.arg("psk");
+    String newOta = server.arg("otapwd") == PASSWORD_MASK ? ota_pwd : server.arg("otapwd");
+    saveWifi(server.arg("ssid"), newPsk, server.arg("hn"), newOta);
   }
   String initSavePage = FPSTR(html_init_save);
   initSavePage.replace("_TXT_INIT_REBOOT_MESS_", FPSTR(txt_init_reboot_mes));
@@ -921,14 +914,17 @@ void handleSaveWifi()
 
 void handleSaveInit()
 {
-  if (!checkLogin())
+  if (!checkLogin() || !checkSameOrigin())
     return;
 
   // Serial.println(F("Saving wifi config"));
   if (server.method() == HTTP_POST)
   {
-    saveWifi(server.arg("ssid"), server.arg("psk"), server.arg("hn"), server.arg("otapwd"));
-    saveMqtt(server.arg("fn"), server.arg("mh"), server.arg("ml"), server.arg("mu"), server.arg("mp"), server.arg("mt"));
+    String newPsk = server.arg("psk") == PASSWORD_MASK ? ap_pwd : server.arg("psk");
+    String newOta = server.arg("otapwd") == PASSWORD_MASK ? ota_pwd : server.arg("otapwd");
+    String newMqttPwd = server.arg("mp") == PASSWORD_MASK ? mqtt_password : server.arg("mp");
+    saveWifi(server.arg("ssid"), newPsk, server.arg("hn"), newOta);
+    saveMqtt(server.arg("fn"), server.arg("mh"), server.arg("ml"), server.arg("mu"), newMqttPwd, server.arg("mt"));
   }
   String initSavePage = FPSTR(html_init_save);
   initSavePage.replace("_TXT_INIT_REBOOT_MESS_", FPSTR(txt_init_reboot_mes));
@@ -939,7 +935,7 @@ void handleSaveInit()
 
 void handleReboot()
 {
-  if (!checkLogin())
+  if (!checkLogin() || !checkSameOrigin())
     return;
 
   String initRebootPage = FPSTR(html_init_reboot);
@@ -954,8 +950,10 @@ void handleRoot()
   if (!checkLogin())
     return;
 
-  if (server.hasArg("REBOOT"))
+  if (server.method() == HTTP_POST && server.hasArg("REBOOT"))
   {
+    if (!checkSameOrigin())
+      return;
     String rebootPage = FPSTR(html_page_reboot);
     String countDown = FPSTR(count_down_script);
     rebootPage.replace("_TXT_M_REBOOT_", FPSTR(txt_m_reboot));
@@ -1002,12 +1000,12 @@ void handleInitSetup()
   initSetupPage.replace("_TXT_MQTT_USER_", FPSTR(txt_mqtt_user));
   initSetupPage.replace("_TXT_MQTT_PASSWORD_", FPSTR(txt_mqtt_password));
   initSetupPage.replace("_TXT_MQTT_TOPIC_", FPSTR(txt_mqtt_topic));
-  initSetupPage.replace(F("_MQTT_FN_"), hostname);
+  initSetupPage.replace(F("_MQTT_FN_"), htmlEscape(hostname));
   initSetupPage.replace(F("_MQTT_HOST_"), "");
   initSetupPage.replace(F("_MQTT_PORT_"), "");
   initSetupPage.replace(F("_MQTT_USER_"), "");
   initSetupPage.replace(F("_MQTT_PASSWORD_"), "");
-  initSetupPage.replace(F("_MQTT_TOPIC_"), mqtt_topic);
+  initSetupPage.replace(F("_MQTT_TOPIC_"), htmlEscape(mqtt_topic));
 
   sendWrappedHTML(initSetupPage);
 }
@@ -1017,13 +1015,15 @@ void handleSetup()
   if (!checkLogin())
     return;
 
-  if (server.hasArg("RESET"))
+  if (server.method() == HTTP_POST && server.hasArg("RESET"))
   {
+    if (!checkSameOrigin())
+      return;
     String pageReset = FPSTR(html_page_reset);
     String ssid = hostnamePrefix;
     ssid += getId();
     pageReset.replace("_TXT_M_RESET_", FPSTR(txt_m_reset));
-    pageReset.replace("_SSID_", ssid);
+    pageReset.replace("_SSID_", htmlEscape(ssid));
     sendWrappedHTML(pageReset);
     SPIFFS.format();
     delay(500);
@@ -1064,6 +1064,8 @@ void handleOthers()
 
   if (server.method() == HTTP_POST)
   {
+    if (!checkSameOrigin())
+      return;
     saveOthers(server.arg("HAA"), server.arg("haat"), server.arg("AVAIL_REPORT"), server.arg("Debug"));
     rebootAndSendPage();
   }
@@ -1080,7 +1082,7 @@ void handleOthers()
     othersPage.replace("_TXT_OTHERS_AVAILABILITY_REPORT_", FPSTR(txt_others_availability_report));
     othersPage.replace("_TXT_OTHERS_DEBUG_", FPSTR(txt_others_debug));
 
-    othersPage.replace("_HAA_TOPIC_", others_haa_topic);
+    othersPage.replace("_HAA_TOPIC_", htmlEscape(others_haa_topic));
     if (others_haa)
     {
       othersPage.replace("_HAA_ON_", "selected");
@@ -1118,7 +1120,10 @@ void handleMqtt()
 
   if (server.method() == HTTP_POST)
   {
-    saveMqtt(server.arg("fn"), server.arg("mh"), server.arg("ml"), server.arg("mu"), server.arg("mp"), server.arg("mt"));
+    if (!checkSameOrigin())
+      return;
+    String newMqttPwd = server.arg("mp") == PASSWORD_MASK ? mqtt_password : server.arg("mp");
+    saveMqtt(server.arg("fn"), server.arg("mh"), server.arg("ml"), server.arg("mu"), newMqttPwd, server.arg("mt"));
     rebootAndSendPage();
   }
   else
@@ -1133,12 +1138,12 @@ void handleMqtt()
     mqttPage.replace("_TXT_MQTT_USER_", FPSTR(txt_mqtt_user));
     mqttPage.replace("_TXT_MQTT_PASSWORD_", FPSTR(txt_mqtt_password));
     mqttPage.replace("_TXT_MQTT_TOPIC_", FPSTR(txt_mqtt_topic));
-    mqttPage.replace(F("_MQTT_FN_"), mqtt_fn);
-    mqttPage.replace(F("_MQTT_HOST_"), mqtt_server);
-    mqttPage.replace(F("_MQTT_PORT_"), String(mqtt_port));
-    mqttPage.replace(F("_MQTT_USER_"), mqtt_username);
-    mqttPage.replace(F("_MQTT_PASSWORD_"), mqtt_password);
-    mqttPage.replace(F("_MQTT_TOPIC_"), mqtt_topic);
+    mqttPage.replace(F("_MQTT_FN_"), htmlEscape(mqtt_fn));
+    mqttPage.replace(F("_MQTT_HOST_"), htmlEscape(mqtt_server));
+    mqttPage.replace(F("_MQTT_PORT_"), htmlEscape(String(mqtt_port)));
+    mqttPage.replace(F("_MQTT_USER_"), htmlEscape(mqtt_username));
+    mqttPage.replace(F("_MQTT_PASSWORD_"), mqtt_password.length() > 0 ? PASSWORD_MASK : "");
+    mqttPage.replace(F("_MQTT_TOPIC_"), htmlEscape(mqtt_topic));
     sendWrappedHTML(mqttPage);
   }
 }
@@ -1150,7 +1155,10 @@ void handleUnit()
 
   if (server.method() == HTTP_POST)
   {
-    saveUnit(server.arg("tu"), server.arg("md"), server.arg("update_int"), server.arg("lpw"), (String)convertLocalUnitToCelsius(server.arg("min_temp").toInt(), useFahrenheit), (String)convertLocalUnitToCelsius(server.arg("max_temp").toInt(), useFahrenheit), server.arg("temp_step"), server.arg("beep"), server.arg("led"));
+    if (!checkSameOrigin())
+      return;
+    String newLoginPwd = server.arg("lpw") == PASSWORD_MASK ? login_password : server.arg("lpw");
+    saveUnit(server.arg("tu"), server.arg("md"), server.arg("update_int"), newLoginPwd, (String)convertLocalUnitToCelsius(server.arg("min_temp").toInt(), useFahrenheit), (String)convertLocalUnitToCelsius(server.arg("max_temp").toInt(), useFahrenheit), server.arg("temp_step"), server.arg("beep"), server.arg("led"));
     rebootAndSendPage();
   }
   else
@@ -1181,9 +1189,9 @@ void handleUnit()
     unitPage.replace("_TXT_F_BEEP_OFF_", FPSTR(txt_f_beep_off));
     unitPage.replace("_TXT_F_LED_ON_", FPSTR(txt_f_led_on));
     unitPage.replace("_TXT_F_LED_OFF_", FPSTR(txt_f_led_off));
-    unitPage.replace(F("_MIN_TEMP_"), String(convertCelsiusToLocalUnit(min_temp, useFahrenheit)));
-    unitPage.replace(F("_MAX_TEMP_"), String(convertCelsiusToLocalUnit(max_temp, useFahrenheit)));
-    unitPage.replace(F("_TEMP_STEP_"), String(temp_step));
+    unitPage.replace(F("_MIN_TEMP_"), htmlEscape(String(convertCelsiusToLocalUnit(min_temp, useFahrenheit))));
+    unitPage.replace(F("_MAX_TEMP_"), htmlEscape(String(convertCelsiusToLocalUnit(max_temp, useFahrenheit))));
+    unitPage.replace(F("_TEMP_STEP_"), htmlEscape(String(temp_step)));
     // temp
     if (useFahrenheit)
       unitPage.replace(F("_TU_FAH_"), F("selected"));
@@ -1194,7 +1202,7 @@ void handleUnit()
       unitPage.replace(F("_MD_ALL_"), F("selected"));
     else
       unitPage.replace(F("_MD_NONHEAT_"), F("selected"));
-    unitPage.replace(F("_LOGIN_PASSWORD_"), login_password);
+    unitPage.replace(F("_LOGIN_PASSWORD_"), login_password.length() > 0 ? PASSWORD_MASK : "");
 
     // beep
     if (beep)
@@ -1238,7 +1246,11 @@ void handleWifi()
 
   if (server.method() == HTTP_POST)
   {
-    saveWifi(server.arg("ssid"), server.arg("psk"), server.arg("hn"), server.arg("otapwd"));
+    if (!checkSameOrigin())
+      return;
+    String newPsk = server.arg("psk") == PASSWORD_MASK ? ap_pwd : server.arg("psk");
+    String newOta = server.arg("otapwd") == PASSWORD_MASK ? ota_pwd : server.arg("otapwd");
+    saveWifi(server.arg("ssid"), newPsk, server.arg("hn"), newOta);
     rebootAndSendPage();
 #ifdef ESP32
     ESP.restart();
@@ -1249,12 +1261,6 @@ void handleWifi()
   else
   {
     String wifiPage = FPSTR(html_page_wifi);
-    String str_ap_ssid = ap_ssid;
-    String str_ap_pwd = ap_pwd;
-    String str_ota_pwd = ota_pwd;
-    str_ap_ssid.replace("'", F("&apos;"));
-    str_ap_pwd.replace("'", F("&apos;"));
-    str_ota_pwd.replace("'", F("&apos;"));
     wifiPage.replace("_TXT_SAVE_", FPSTR(txt_save));
     wifiPage.replace("_TXT_BACK_", FPSTR(txt_back));
     wifiPage.replace("_TXT_WIFI_TITLE_", FPSTR(txt_wifi_title));
@@ -1262,9 +1268,9 @@ void handleWifi()
     wifiPage.replace("_TXT_WIFI_SSID_", FPSTR(txt_wifi_SSID));
     wifiPage.replace("_TXT_WIFI_PSK_", FPSTR(txt_wifi_psk));
     wifiPage.replace("_TXT_WIFI_OTAP_", FPSTR(txt_wifi_otap));
-    wifiPage.replace(F("_SSID_"), str_ap_ssid);
-    wifiPage.replace(F("_PSK_"), str_ap_pwd);
-    wifiPage.replace(F("_OTA_PWD_"), str_ota_pwd);
+    wifiPage.replace(F("_SSID_"), htmlEscape(ap_ssid));
+    wifiPage.replace(F("_PSK_"), ap_pwd.length() > 0 ? PASSWORD_MASK : "");
+    wifiPage.replace(F("_OTA_PWD_"), ota_pwd.length() > 0 ? PASSWORD_MASK : "");
     sendWrappedHTML(wifiPage);
   }
 }
@@ -1501,16 +1507,19 @@ void handleLogin()
     if (server.hasArg("LOGOUT"))
     {
       // logout
+      session_token = "";
       server.sendHeader("Cache-Control", "no-cache");
-      server.sendHeader("Set-Cookie", "M2MSESSIONID=0");
+      server.sendHeader("Set-Cookie", "M2MSESSIONID=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
       loginSuccess = false;
     }
     if (server.hasArg("USERNAME") && server.hasArg("PASSWORD"))
     {
-      if (server.arg("USERNAME") == "admin" && server.arg("PASSWORD") == login_password)
+      if (constantTimeEquals(server.arg("USERNAME"), "admin") && constantTimeEquals(server.arg("PASSWORD"), login_password))
       {
+        session_token = generateSessionToken();
+        session_last_seen_ms = millis();
         server.sendHeader("Cache-Control", "no-cache");
-        server.sendHeader("Set-Cookie", "M2MSESSIONID=1");
+        server.sendHeader("Set-Cookie", "M2MSESSIONID=" + session_token + "; Path=/; HttpOnly; SameSite=Strict");
         loginSuccess = true;
         msg = F("<span style='color:#47c266;font-weight:bold;'>");
         msg += FPSTR(txt_login_sucess);
@@ -1572,6 +1581,9 @@ void handleUpgrade()
 
 void handleUploadDone()
 {
+  if (!checkLogin() || !checkSameOrigin())
+    return;
+
   Log.ln(TAG,"Upload done");
   bool restartflag = false;
   String uploadDonePage = FPSTR(html_page_upload);
@@ -1645,8 +1657,12 @@ void handleUploadDone()
 
 void handleUploadLoop()
 {
-  if (!checkLogin())
+  if (!checkLogin() || !checkSameOrigin())
+  {
+    uploaderror = 7;
+    Update.end();
     return;
+  }
 
   // Log.ln(TAG, "Upload Loop");
   // Based on ESP8266HTTPUpdateServer.cpp uses ESP8266WebServer Parsing.cpp and Cores Updater.cpp (Update)
@@ -1770,7 +1786,7 @@ void handleAPILogs()
 
   if (server.method() == HTTP_GET)
   {
-    server.send(200, F("text/html"), Log.getLogs());
+    server.send(200, F("text/plain; charset=utf-8"), Log.getLogs());
   }
 }
 
@@ -2058,8 +2074,12 @@ void hpSendLocalState()
 void mqttCallback(char *topic, byte *payload, unsigned int length)
 {
   bool hvacControl = false;
-  // Copy payload into message buffer
-  char message[length + 1];
+  char message[512];
+  if (length >= sizeof(message))
+  {
+    Log.ln(TAG, "MQTT payload too large");
+    return;
+  }
   for (unsigned int i = 0; i < length; i++)
   {
     message[i] = (char)payload[i];
@@ -2205,23 +2225,26 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
     }
   }
   else if (strcmp(topic, ha_custom_packet.c_str()) == 0)
-  { // send custom packet for advance user
-    String custom = message;
-
-    // copy custom packet to char array
-    char buffer[(custom.length() + 1)]; // +1 for the NULL at the end
-    custom.toCharArray(buffer, (custom.length() + 1));
+  { // send custom packet for advance user (only when debug mode is enabled)
+    if (!_debugMode)
+    {
+      Log.ln(TAG, "Ignored custom/send while debug mode is off");
+      return;
+    }
+    char buffer[128];
+    strncpy(buffer, message, sizeof(buffer) - 1);
+    buffer[sizeof(buffer) - 1] = '\0';
 
     byte bytes[20]; // max custom packet bytes is 20
     int byteCount = 0;
     char *nextByte;
 
-    // loop over the byte string, breaking it up by spaces (or at the end of the line - \n)
+    // loop over the byte string, breaking it up by spaces
     nextByte = strtok(buffer, " ");
     while (nextByte != NULL && byteCount < 20)
     {
       bytes[byteCount] = strtol(nextByte, NULL, 16); // convert from hex string
-      nextByte = strtok(NULL, "   ");
+      nextByte = strtok(NULL, " ");
       byteCount++;
     }
 
@@ -2263,9 +2286,9 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
 
 }
 
-void addMQTTDeviceInfo(DynamicJsonDocument *JsonDocument)
+void addMQTTDeviceInfo(JsonDocument &doc)
 {
-  JsonObject haConfigDevice = JsonDocument->createNestedObject("device");
+  JsonObject haConfigDevice = doc.createNestedObject("device");
 
   haConfigDevice["ids"] = mqtt_fn;
   haConfigDevice["name"] = mqtt_fn;
@@ -2274,21 +2297,41 @@ void addMQTTDeviceInfo(DynamicJsonDocument *JsonDocument)
   haConfigDevice["mf"] = "MITSUBISHI ELECTRIC";
   haConfigDevice["hw"] = hardware_version;
   haConfigDevice["cu"] = "http://" + WiFi.localIP().toString();
+
+  if (others_avail_report)
+  {
+    doc["avty_t"] = ha_availability_topic;
+    doc["pl_avail"] = mqtt_payload_available;
+    doc["pl_not_avail"] = mqtt_payload_unavailable;
+  }
+}
+
+void publishHADiscovery(const String &topic, JsonDocument &doc, String &out)
+{
+  if (doc.overflowed())
+  {
+    Log.ln(TAG, "HA discovery JSON overflow");
+    return;
+  }
+  out.clear();
+  serializeJson(doc, out);
+  mqtt_client.beginPublish(topic.c_str(), out.length(), true);
+  mqtt_client.print(out);
+  mqtt_client.endPublish();
 }
 
 void haConfig()
 {
+  DynamicJsonDocument haDoc(3072);
+  String mqttOutput;
+  mqttOutput.reserve(1600);
 
-  // send HA config packet
-  // setup HA payload device
-  const size_t capacityClimateConfig = JSON_ARRAY_SIZE(7) + 2 * JSON_ARRAY_SIZE(6) + JSON_ARRAY_SIZE(7) + JSON_OBJECT_SIZE(30) + 2048;
-  DynamicJsonDocument haClimateConfig(capacityClimateConfig);
+  // Climate entity config
+  haDoc["name"] = nullptr;
+  haDoc["unique_id"] = getId();
+  haDoc["icon"] = HA_AC_icon;
 
-  haClimateConfig["name"] = nullptr;
-  haClimateConfig["unique_id"] = getId();
-  haClimateConfig["icon"] = HA_AC_icon;
-
-  JsonArray haConfigModes = haClimateConfig.createNestedArray("modes");
+  JsonArray haConfigModes = haDoc.createNestedArray("modes");
   haConfigModes.add("heat_cool"); // native AUTO mode
   haConfigModes.add("cool");
   haConfigModes.add("dry");
@@ -2299,37 +2342,31 @@ void haConfig()
   haConfigModes.add("fan_only"); // native FAN mode
   haConfigModes.add("off");
 
-  haClimateConfig["mode_cmd_t"] = ha_mode_set_topic;
-  haClimateConfig["mode_stat_t"] = ha_state_topic;
-  haClimateConfig["mode_stat_tpl"] = F("{{ value_json.mode if (value_json is defined and value_json.mode is defined and value_json.mode|length) else 'off' }}"); // Set default value for fix "Could not parse data for HA"
-  haClimateConfig["temp_cmd_t"] = ha_temp_set_topic;
-  haClimateConfig["temp_stat_t"] = ha_state_topic;
+  haDoc["mode_cmd_t"] = ha_mode_set_topic;
+  haDoc["mode_stat_t"] = ha_state_topic;
+  haDoc["mode_stat_tpl"] = F("{{ value_json.mode if (value_json is defined and value_json.mode is defined and value_json.mode|length) else 'off' }}"); // Set default value for fix "Could not parse data for HA"
+  haDoc["temp_cmd_t"] = ha_temp_set_topic;
+  haDoc["temp_stat_t"] = ha_state_topic;
 
-  if (others_avail_report)
-  {
-    haClimateConfig["avty_t"] = ha_availability_topic;          // MQTT last will (status) messages topic
-    haClimateConfig["pl_not_avail"] = mqtt_payload_unavailable; // MQTT offline message payload
-    haClimateConfig["pl_avail"] = mqtt_payload_available;       // MQTT online message payload
-  }
   // Set default value for fix "Could not parse data for HA"
   String temp_stat_tpl_str = F("{% if (value_json is defined and value_json.temperature is defined) %}{% if (value_json.temperature|int > ");
   temp_stat_tpl_str += (String)convertCelsiusToLocalUnit(min_temp, useFahrenheit) + " and value_json.temperature|int < ";
   temp_stat_tpl_str += (String)convertCelsiusToLocalUnit(max_temp, useFahrenheit) + ") %}{{ value_json.temperature }}";
   temp_stat_tpl_str += "{% elif (value_json.temperature|int < " + (String)convertCelsiusToLocalUnit(min_temp, useFahrenheit) + ") %}" + (String)convertCelsiusToLocalUnit(min_temp, useFahrenheit) + "{% elif (value_json.temperature|int > " + (String)convertCelsiusToLocalUnit(max_temp, useFahrenheit) + ") %}" + (String)convertCelsiusToLocalUnit(max_temp, useFahrenheit) + "{% endif %}{% else %}" + (String)convertCelsiusToLocalUnit(22, useFahrenheit) + "{% endif %}";
-  haClimateConfig["temp_stat_tpl"] = temp_stat_tpl_str;
-  haClimateConfig["curr_temp_t"] = ha_state_topic;
+  haDoc["temp_stat_tpl"] = temp_stat_tpl_str;
+  haDoc["curr_temp_t"] = ha_state_topic;
   String curr_temp_tpl_str = F("{{ value_json.roomTemperature if (value_json is defined and value_json.roomTemperature is defined and value_json.roomTemperature|int > ");
   curr_temp_tpl_str += (String)convertCelsiusToLocalUnit(1, useFahrenheit) + ") else '" + (String)convertCelsiusToLocalUnit(26, useFahrenheit) + "' }}"; // Set default value for fix "Could not parse data for HA"
-  haClimateConfig["curr_temp_tpl"] = curr_temp_tpl_str;
-  haClimateConfig["min_temp"] = convertCelsiusToLocalUnit(min_temp, useFahrenheit);
-  haClimateConfig["max_temp"] = convertCelsiusToLocalUnit(max_temp, useFahrenheit);
-  haClimateConfig["temp_step"] = temp_step;
-  haClimateConfig["pow_cmd_t"] = ha_power_set_topic;
-  haClimateConfig["temperature_unit"] = useFahrenheit ? "F" : "C";
+  haDoc["curr_temp_tpl"] = curr_temp_tpl_str;
+  haDoc["min_temp"] = convertCelsiusToLocalUnit(min_temp, useFahrenheit);
+  haDoc["max_temp"] = convertCelsiusToLocalUnit(max_temp, useFahrenheit);
+  haDoc["temp_step"] = temp_step;
+  haDoc["pow_cmd_t"] = ha_power_set_topic;
+  haDoc["temperature_unit"] = useFahrenheit ? "F" : "C";
   String curr_pwr_tpl_str = "{{ value_json.power if (value_json is defined and value_json.power is defined and value_json.power|int >= 0) else '' }}";      // Set default value for fix "Could not parse data for HA"
   String cur_energy_tpl_str = "{{ value_json.energy if (value_json is defined and value_json.energy is defined and value_json.energy|int >= 0) else '' }}"; // Set default value for fix "Could not parse data for HA"
 
-  JsonArray haConfigFan_modes = haClimateConfig.createNestedArray("fan_modes");
+  JsonArray haConfigFan_modes = haDoc.createNestedArray("fan_modes");
   haConfigFan_modes.add("AUTO");
   haConfigFan_modes.add("QUIET");
   haConfigFan_modes.add("1");
@@ -2337,11 +2374,11 @@ void haConfig()
   haConfigFan_modes.add("3");
   haConfigFan_modes.add("4");
 
-  haClimateConfig["fan_mode_cmd_t"] = ha_fan_set_topic;
-  haClimateConfig["fan_mode_stat_t"] = ha_state_topic;
-  haClimateConfig["fan_mode_stat_tpl"] = F("{{ value_json.fan if (value_json is defined and value_json.fan is defined and value_json.fan|length) else 'AUTO' }}"); // Set default value for fix "Could not parse data for HA"
+  haDoc["fan_mode_cmd_t"] = ha_fan_set_topic;
+  haDoc["fan_mode_stat_t"] = ha_state_topic;
+  haDoc["fan_mode_stat_tpl"] = F("{{ value_json.fan if (value_json is defined and value_json.fan is defined and value_json.fan|length) else 'AUTO' }}"); // Set default value for fix "Could not parse data for HA"
 
-  JsonArray haConfigSwing_modes = haClimateConfig.createNestedArray("swing_modes");
+  JsonArray haConfigSwing_modes = haDoc.createNestedArray("swing_modes");
   haConfigSwing_modes.add("AUTO");
   haConfigSwing_modes.add("1");
   haConfigSwing_modes.add("2");
@@ -2350,111 +2387,79 @@ void haConfig()
   haConfigSwing_modes.add("5");
   haConfigSwing_modes.add("SWING");
 
-  haClimateConfig["swing_mode_cmd_t"] = ha_vane_set_topic;
-  haClimateConfig["swing_mode_stat_t"] = ha_state_topic;
-  haClimateConfig["swing_mode_stat_tpl"] = F("{{ value_json.vane if (value_json is defined and value_json.vane is defined and value_json.vane|length) else 'AUTO' }}"); // Set default value for fix "Could not parse data for HA"
-  haClimateConfig["action_topic"] = ha_state_topic;
-  haClimateConfig["action_template"] = F("{{ value_json.action if (value_json is defined and value_json.action is defined and value_json.action|length) else 'idle' }}"); // Set default value for fix "Could not parse data for HA"
+  haDoc["swing_mode_cmd_t"] = ha_vane_set_topic;
+  haDoc["swing_mode_stat_t"] = ha_state_topic;
+  haDoc["swing_mode_stat_tpl"] = F("{{ value_json.vane if (value_json is defined and value_json.vane is defined and value_json.vane|length) else 'AUTO' }}"); // Set default value for fix "Could not parse data for HA"
+  haDoc["action_topic"] = ha_state_topic;
+  haDoc["action_template"] = F("{{ value_json.action if (value_json is defined and value_json.action is defined and value_json.action|length) else 'idle' }}"); // Set default value for fix "Could not parse data for HA"
 
-  addMQTTDeviceInfo(&haClimateConfig);
-
-  String mqttOutput;
-  serializeJson(haClimateConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_climate_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_climate_config_topic, haDoc, mqttOutput);
 
   // Room Temperature config
-  const size_t capacityRoomTempConfig = JSON_OBJECT_SIZE(7) + JSON_OBJECT_SIZE(8) + 2048;
-  ;
-  DynamicJsonDocument haRoomTempSensorConfig(capacityRoomTempConfig);
-  haRoomTempSensorConfig["name"] = "Room temperature";
-  haRoomTempSensorConfig["unique_id"] = getId() + "_room_temp";
-  haRoomTempSensorConfig["icon"] = HA_thermometer_icon;
-  haRoomTempSensorConfig["unit_of_measurement"] = useFahrenheit ? "°F" : "°C";
-  haRoomTempSensorConfig["device_class"] = "Temperature";
-  haRoomTempSensorConfig["state_topic"] = ha_state_topic;
-  haRoomTempSensorConfig["value_template"] = curr_temp_tpl_str;
+  haDoc.clear();
+  haDoc["name"] = "Room temperature";
+  haDoc["unique_id"] = getId() + "_room_temp";
+  haDoc["icon"] = HA_thermometer_icon;
+  haDoc["unit_of_measurement"] = useFahrenheit ? "°F" : "°C";
+  haDoc["device_class"] = "temperature";
+  haDoc["state_class"] = "measurement";
+  haDoc["state_topic"] = ha_state_topic;
+  haDoc["value_template"] = curr_temp_tpl_str;
 
-  addMQTTDeviceInfo(&haRoomTempSensorConfig);
-
-  mqttOutput.clear();
-  serializeJson(haRoomTempSensorConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_sensor_room_temp_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_sensor_room_temp_config_topic, haDoc, mqttOutput);
 
   // Power sensor config
-  const size_t capacityPowerSensorConfig = JSON_OBJECT_SIZE(7) + JSON_OBJECT_SIZE(8) + 2048;
-  ;
-  DynamicJsonDocument haPowerSensorConfig(capacityPowerSensorConfig);
-  haPowerSensorConfig["name"] = "Power";
-  haPowerSensorConfig["unique_id"] = getId() + "_power";
-  haPowerSensorConfig["icon"] = HA_lightning_bolt;
-  haPowerSensorConfig["unit_of_measurement"] = "W";
-  haPowerSensorConfig["device_class"] = "power";
-  haPowerSensorConfig["state_topic"] = ha_state_topic;
-  haPowerSensorConfig["value_template"] = curr_pwr_tpl_str;
+  haDoc.clear();
+  haDoc["name"] = "Power";
+  haDoc["unique_id"] = getId() + "_power";
+  haDoc["icon"] = HA_lightning_bolt;
+  haDoc["unit_of_measurement"] = "W";
+  haDoc["device_class"] = "power";
+  haDoc["state_class"] = "measurement";
+  haDoc["state_topic"] = ha_state_topic;
+  haDoc["value_template"] = curr_pwr_tpl_str;
 
-  addMQTTDeviceInfo(&haPowerSensorConfig);
-
-  mqttOutput.clear();
-  serializeJson(haPowerSensorConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_sensor_power_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_sensor_power_config_topic, haDoc, mqttOutput);
 
   // Energy sensor config
-  const size_t capacityEnergySensorConfig = JSON_OBJECT_SIZE(9) + JSON_OBJECT_SIZE(8) + 2048;
-  ;
-  DynamicJsonDocument haEnergySensorConfig(capacityEnergySensorConfig);
-  haEnergySensorConfig["name"] = "Energy";
-  haEnergySensorConfig["unique_id"] = getId() + "_energy";
-  haEnergySensorConfig["icon"] = HA_counter;
-  haEnergySensorConfig["unit_of_measurement"] = "kWh";
-  haEnergySensorConfig["device_class"] = "energy";
-  haEnergySensorConfig["state_topic"] = ha_state_topic;
-  haEnergySensorConfig["value_template"] = cur_energy_tpl_str;
-  haEnergySensorConfig["state_class"] = "total_increasing";
-  haEnergySensorConfig["suggested_display_precision"] = 1;
+  haDoc.clear();
+  haDoc["name"] = "Energy";
+  haDoc["unique_id"] = getId() + "_energy";
+  haDoc["icon"] = HA_counter;
+  haDoc["unit_of_measurement"] = "kWh";
+  haDoc["device_class"] = "energy";
+  haDoc["state_topic"] = ha_state_topic;
+  haDoc["value_template"] = cur_energy_tpl_str;
+  haDoc["state_class"] = "total_increasing";
+  haDoc["suggested_display_precision"] = 1;
 
-  addMQTTDeviceInfo(&haEnergySensorConfig);
-
-  mqttOutput.clear();
-  serializeJson(haEnergySensorConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_sensor_energy_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_sensor_energy_config_topic, haDoc, mqttOutput);
 
   // Energy reset button config
-  const size_t capacityEnergyResetButtonConfig = JSON_OBJECT_SIZE(6) + JSON_OBJECT_SIZE(8) + 2048;
-  ;
-  DynamicJsonDocument haEnergyResetButtonConfig(capacityEnergyResetButtonConfig);
-  haEnergyResetButtonConfig["name"] = "Energy Reset";
-  haEnergyResetButtonConfig["unique_id"] = getId() + "_energy_reset";
-  haEnergyResetButtonConfig["icon"] = HA_restart;
-  haEnergyResetButtonConfig["command_topic"] = ha_button_energy_set_topic;
-  haEnergyResetButtonConfig["entity_category"] = "config";
-  haEnergyResetButtonConfig["payload_press"] = "0";
+  haDoc.clear();
+  haDoc["name"] = "Energy Reset";
+  haDoc["unique_id"] = getId() + "_energy_reset";
+  haDoc["icon"] = HA_restart;
+  haDoc["command_topic"] = ha_button_energy_set_topic;
+  haDoc["entity_category"] = "config";
+  haDoc["payload_press"] = "0";
 
-  addMQTTDeviceInfo(&haEnergyResetButtonConfig);
-
-  mqttOutput.clear();
-  serializeJson(haEnergyResetButtonConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_button_reset_energy_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_button_reset_energy_config_topic, haDoc, mqttOutput);
 
   // Vane vertical config
-  const size_t capacityVaneVerticalConfig = JSON_ARRAY_SIZE(8) + JSON_OBJECT_SIZE(7) + JSON_OBJECT_SIZE(8) + 2048;
-  DynamicJsonDocument haVaneVerticalConfig(capacityVaneVerticalConfig);
-  haVaneVerticalConfig["name"] = "Vane Vertical";
-  haVaneVerticalConfig["unique_id"] = getId() + "_vane_vertical";
-  haVaneVerticalConfig["icon"] = HA_vane_vertical_icon;
-  haVaneVerticalConfig["state_topic"] = ha_state_topic;
-  haVaneVerticalConfig["value_template"] = F("{{ value_json.vane if (value_json is defined and value_json.vane is defined and value_json.vane|length) else 'AUTO' }}"); // Set default value for fix "Could not parse data for HA"
-  haVaneVerticalConfig["command_topic"] = ha_vane_set_topic;
-  JsonArray haConfighVaneVerticalOptions = haVaneVerticalConfig.createNestedArray("options");
+  haDoc.clear();
+  haDoc["name"] = "Vane Vertical";
+  haDoc["unique_id"] = getId() + "_vane_vertical";
+  haDoc["icon"] = HA_vane_vertical_icon;
+  haDoc["state_topic"] = ha_state_topic;
+  haDoc["value_template"] = F("{{ value_json.vane if (value_json is defined and value_json.vane is defined and value_json.vane|length) else 'AUTO' }}"); // Set default value for fix "Could not parse data for HA"
+  haDoc["command_topic"] = ha_vane_set_topic;
+  JsonArray haConfighVaneVerticalOptions = haDoc.createNestedArray("options");
   haConfighVaneVerticalOptions.add("AUTO");
   haConfighVaneVerticalOptions.add("1");
   haConfighVaneVerticalOptions.add("2");
@@ -2463,77 +2468,55 @@ void haConfig()
   haConfighVaneVerticalOptions.add("5");
   haConfighVaneVerticalOptions.add("SWING");
 
-  addMQTTDeviceInfo(&haVaneVerticalConfig);
-
-  mqttOutput.clear();
-  serializeJson(haVaneVerticalConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_select_vane_vertical_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_select_vane_vertical_config_topic, haDoc, mqttOutput);
 
   // Vane horizontal config
-  const size_t capacityVaneHorizontalConfig = JSON_ARRAY_SIZE(7) + JSON_OBJECT_SIZE(7) + JSON_OBJECT_SIZE(8) + 2048;
-  DynamicJsonDocument haVaneHorizontalConfig(capacityVaneHorizontalConfig);
-  haVaneHorizontalConfig["name"] = "Vane Horizontal";
-  haVaneHorizontalConfig["unique_id"] = getId() + "_vane_horizontal";
-  haVaneHorizontalConfig["icon"] = HA_vane_horizontal_icon;
-  haVaneHorizontalConfig["state_topic"] = ha_state_topic;
-  haVaneHorizontalConfig["value_template"] = F("{{ value_json.wideVane if (value_json is defined and value_json.wideVane is defined and value_json.wideVane|length) else 'SWING' }}"); // Set default value for fix "Could not parse data for HA"
-  haVaneHorizontalConfig["command_topic"] = ha_wideVane_set_topic;
-  JsonArray haConfigVaneHorizontalOptions = haVaneHorizontalConfig.createNestedArray("options");
+  haDoc.clear();
+  haDoc["name"] = "Vane Horizontal";
+  haDoc["unique_id"] = getId() + "_vane_horizontal";
+  haDoc["icon"] = HA_vane_horizontal_icon;
+  haDoc["state_topic"] = ha_state_topic;
+  haDoc["value_template"] = F("{{ value_json.wideVane if (value_json is defined and value_json.wideVane is defined and value_json.wideVane|length) else 'SWING' }}"); // Set default value for fix "Could not parse data for HA"
+  haDoc["command_topic"] = ha_wideVane_set_topic;
+  JsonArray haConfigVaneHorizontalOptions = haDoc.createNestedArray("options");
   haConfigVaneHorizontalOptions.add("<<");
   haConfigVaneHorizontalOptions.add("<");
   haConfigVaneHorizontalOptions.add("|");
   haConfigVaneHorizontalOptions.add(">");
   haConfigVaneHorizontalOptions.add(">>");
   haConfigVaneHorizontalOptions.add("SWING");
-  addMQTTDeviceInfo(&haVaneHorizontalConfig);
 
-  mqttOutput.clear();
-  serializeJson(haVaneHorizontalConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_select_vane_horizontal_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_select_vane_horizontal_config_topic, haDoc, mqttOutput);
 
   #ifdef ESP32
   // LED Switch config
-  const size_t capacityLEDSwitchConfig = JSON_OBJECT_SIZE(7) + JSON_OBJECT_SIZE(8) + 2048;
-  DynamicJsonDocument haLEDSwitchConfig(capacityLEDSwitchConfig);
-  haLEDSwitchConfig["name"] = "LED";
-  haLEDSwitchConfig["unique_id"] = getId() + "_unit_led";
-  haLEDSwitchConfig["icon"] = HA_led;
-  haLEDSwitchConfig["command_topic"] = ha_switch_unit_led_set_topic;
-  haLEDSwitchConfig["entity_category"] = "config";
-  haLEDSwitchConfig["state_topic"] = ha_unit_settings_topic;
-  haLEDSwitchConfig["value_template"] = F("{{ value_json.led if (value_json is defined and value_json.led is defined and value_json.led|length) else 'ON' }}"); 
+  haDoc.clear();
+  haDoc["name"] = "LED";
+  haDoc["unique_id"] = getId() + "_unit_led";
+  haDoc["icon"] = HA_led;
+  haDoc["command_topic"] = ha_switch_unit_led_set_topic;
+  haDoc["entity_category"] = "config";
+  haDoc["state_topic"] = ha_unit_settings_topic;
+  haDoc["value_template"] = F("{{ value_json.led if (value_json is defined and value_json.led is defined and value_json.led|length) else 'ON' }}");
 
-  addMQTTDeviceInfo(&haLEDSwitchConfig);
-  mqttOutput.clear();
-  serializeJson(haLEDSwitchConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_switch_unit_led_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_switch_unit_led_config_topic, haDoc, mqttOutput);
 
   // beep config
-  const size_t capacityBeepSwitchConfig = JSON_OBJECT_SIZE(7) + JSON_OBJECT_SIZE(8) + 2048;
-  DynamicJsonDocument haBeepSwitchConfig(capacityBeepSwitchConfig);
-  haBeepSwitchConfig["name"] = "Beep";
-  haBeepSwitchConfig["unique_id"] = getId() + "_unit_beep";
-  haBeepSwitchConfig["icon"] = HA_beep;
-  haBeepSwitchConfig["command_topic"] = ha_switch_unit_beep_set_topic;
-  haBeepSwitchConfig["entity_category"] = "config";
-  haBeepSwitchConfig["state_topic"] = ha_unit_settings_topic;
-  haBeepSwitchConfig["value_template"] = F("{{ value_json.beep if (value_json is defined and value_json.beep is defined and value_json.beep|length) else 'ON' }}"); 
+  haDoc.clear();
+  haDoc["name"] = "Beep";
+  haDoc["unique_id"] = getId() + "_unit_beep";
+  haDoc["icon"] = HA_beep;
+  haDoc["command_topic"] = ha_switch_unit_beep_set_topic;
+  haDoc["entity_category"] = "config";
+  haDoc["state_topic"] = ha_unit_settings_topic;
+  haDoc["value_template"] = F("{{ value_json.beep if (value_json is defined and value_json.beep is defined and value_json.beep|length) else 'ON' }}");
 
-  addMQTTDeviceInfo(&haBeepSwitchConfig);
-  mqttOutput.clear();
-  serializeJson(haBeepSwitchConfig, mqttOutput);
-  mqtt_client.beginPublish(ha_switch_unit_beep_config_topic.c_str(), mqttOutput.length(), true);
-  mqtt_client.print(mqttOutput);
-  mqtt_client.endPublish();
-
+  addMQTTDeviceInfo(haDoc);
+  publishHADiscovery(ha_switch_unit_beep_config_topic, haDoc, mqttOutput);
   #endif
-
 }
 
 void mqttConnect()
@@ -2702,20 +2685,109 @@ String getId()
 #endif
 }
 
+String htmlEscape(const String &raw)
+{
+  String out;
+  out.reserve(raw.length());
+  for (unsigned int i = 0; i < raw.length(); i++)
+  {
+    char c = raw[i];
+    switch (c)
+    {
+    case '&':
+      out += F("&amp;");
+      break;
+    case '<':
+      out += F("&lt;");
+      break;
+    case '>':
+      out += F("&gt;");
+      break;
+    case '"':
+      out += F("&quot;");
+      break;
+    case '\'':
+      out += F("&#39;");
+      break;
+    default:
+      out += c;
+      break;
+    }
+  }
+  return out;
+}
+
+bool constantTimeEquals(const String &a, const String &b)
+{
+  size_t lenA = a.length();
+  size_t lenB = b.length();
+  size_t maxLen = lenA > lenB ? lenA : lenB;
+  volatile uint8_t diff = (uint8_t)(lenA ^ lenB);
+  for (size_t i = 0; i < maxLen; i++)
+  {
+    uint8_t ca = i < lenA ? (uint8_t)a[i] : 0;
+    uint8_t cb = i < lenB ? (uint8_t)b[i] : 0;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+String generateSessionToken()
+{
+  char buf[33];
+  for (int i = 0; i < 4; i++)
+  {
+#ifdef ESP32
+    uint32_t r = esp_random();
+#else
+    uint32_t r = RANDOM_REG32;
+#endif
+    snprintf(buf + (i * 8), 9, "%08lx", (unsigned long)r);
+  }
+  buf[32] = '\0';
+  return String(buf);
+}
+
+bool checkSameOrigin()
+{
+  if (server.hasHeader("Origin"))
+  {
+    String origin = server.header("Origin");
+    String host = server.hostHeader();
+    if (origin.length() > 0 && origin != "null" && host.length() > 0)
+    {
+      if (origin != ("http://" + host) && origin != ("https://" + host))
+      {
+        server.send(403, F("text/plain"), F("Forbidden: cross-origin request"));
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Check if header is present and correct
 bool is_authenticated()
 {
+  if (session_token.length() != 32)
+  {
+    return false;
+  }
+  if ((millis() - session_last_seen_ms) >= SESSION_TIMEOUT_MS)
+  {
+    session_token = "";
+    return false;
+  }
   if (server.hasHeader("Cookie"))
   {
-    // Found cookie;
     String cookie = server.header("Cookie");
-    if (cookie.indexOf("M2MSESSIONID=1") != -1)
+    String expected = "M2MSESSIONID=" + session_token;
+    if (cookie.indexOf(expected) != -1)
     {
-      // Authentication Successful
+      session_last_seen_ms = millis();
       return true;
     }
   }
-  // Authentication Failed
   return false;
 }
 
@@ -2983,14 +3055,13 @@ void setup()
     server.on("/logging", handleLogging);
     server.on("/api/logs", handleAPILogs);
     server.onNotFound(handleNotFound);
+    const char *headerkeys[] = {"User-Agent", "Cookie", "Origin"};
+    size_t headerkeyssize = sizeof(headerkeys) / sizeof(char *);
+    // ask server to track these headers
+    server.collectHeaders(headerkeys, headerkeyssize);
     if (login_password.length() > 0)
     {
       server.on("/login", handleLogin);
-      // here the list of headers to be recorded, use for authentication
-      const char *headerkeys[] = {"User-Agent", "Cookie"};
-      size_t headerkeyssize = sizeof(headerkeys) / sizeof(char *);
-      // ask server to track these headers
-      server.collectHeaders(headerkeys, headerkeyssize);
     }
     server.on("/upgrade", handleUpgrade);
     server.on("/upload", HTTP_POST, handleUploadDone, handleUploadLoop);
@@ -3092,7 +3163,10 @@ void loop()
 {
   bool mqttOK = false;
   server.handleClient();
-  ArduinoOTA.handle();
+  if (ota_enabled)
+  {
+    ArduinoOTA.handle();
+  }
 #ifdef ESP32
   esp_task_wdt_reset();
 #endif

@@ -6,87 +6,89 @@ Logging &Logging::getInstance() {
   return instance   ;
 }
 
-void Logging:: storeLog(char *log, size_t size){
-    // return;
-
-    if (size > 512)
+void Logging::storeLog(char *log, size_t size) {
+    if (log == nullptr || size == 0) {
+        return;
+    }
+    if (size > 512) {
         size = 512;
-
-
-    memcpy(logBuffPTR + logBuffSize , log, sizeof(char) * size );
-
-    logBuffSize += size;
-    
-
-    //Rotate log if buffer full
-    if (logBuffSize + 512 >= LOG_SIZE){
-        // Serial.println("rotate buff");
-        memmove(logBuffPTR, &logBuffPTR[512], logBuffSize);
-        // memmove(logBuffPTR, logBuffPTR +512, logBuffSize);
-        logBuffSize -= 512;
     }
 
+    // Rotate log before writing if buffer would overflow
+    if (logBuffSize + size >= LOG_SIZE) {
+        size_t drop = (size > 512) ? size : 512;
+        if (drop >= logBuffSize) {
+            logBuffSize = 0;
+        } else {
+            memmove(logBuffPTR, logBuffPTR + drop, logBuffSize - drop);
+            logBuffSize -= drop;
+        }
+    }
 
+    memcpy(logBuffPTR + logBuffSize, log, sizeof(char) * size);
+    logBuffSize += size;
 }
 
-
-void Logging:: f(const char* tag, char *format, ...){
-    va_list args;
+static void formatAndEmitLog(Logging &logger, const char *tag, bool addNewline, const char *format, va_list args) {
     char buff[512];
-    int size = 0 ;
+    int prefixLen = snprintf(buff, sizeof(buff), "[%s:%08lu]\t", tag ? tag : "", (unsigned long)(millis() / 1000UL));
+    if (prefixLen < 0) {
+        prefixLen = 0;
+    } else if ((size_t)prefixLen >= sizeof(buff) - 2) {
+        prefixLen = (int)(sizeof(buff) - 3);
+    }
 
-    va_start(args, format);
-    size += sprintf(buff, "[%s:%08d]\t",tag, millis()/1000);
-    size += vsnprintf(&buff[size], 512, format, args);
+    size_t remaining = sizeof(buff) - (size_t)prefixLen - (addNewline ? 1 : 0);
+    int msgLen = vsnprintf(buff + prefixLen, remaining, format ? format : "", args);
+    size_t total = (size_t)prefixLen;
+    if (msgLen > 0) {
+        size_t written = (size_t)msgLen;
+        if (written >= remaining) {
+            written = remaining - 1;
+        }
+        total += written;
+    }
+    if (addNewline && total < sizeof(buff) - 1) {
+        buff[total++] = '\n';
+    }
+    buff[total] = '\0';
 
     #ifdef ESP32
-        //Log to USB-CDC of ESP32-S3
-        for (int i =0 ;  i < size; i++){
+        for (size_t i = 0; i < total; i++) {
             Serial.print(buff[i]);
         }
-    #else
-        //Other logging output here.
     #endif
-    
 
-    this->storeLog(buff, size);
+    logger.storeLog(buff, total);
 }
 
-void Logging::  f(const char* tag, const char *format, ...){
-    this->f(tag, (char*) format);
-}
-
-void Logging:: f(const char* tag,  String string){
-    this->f(tag, string.c_str());
-}
-
-void Logging::  ln(const char* tag, String string){
-    string += "\n";
-    this->f(tag, string.c_str());
-}
-
-void Logging:: ln(const char* tag, const char *format, ...){
-
+void Logging::f(const char* tag, char *format, ...) {
     va_list args;
-    char buff[512];
-    int size = 0 ;
-
     va_start(args, format);
-    size += sprintf(buff, "[%s:%08d]\t",tag, millis()/1000);
-    size += vsnprintf(&buff[size], 512, format, args);
-    buff[size] = '\n';
-    size++;
+    formatAndEmitLog(*this, tag, false, format, args);
+    va_end(args);
+}
 
-    #ifdef ESP32
-        //Log to USB-CDC of ESP32-S3
-        for (int i =0 ;  i < size; i++){
-            Serial.print(buff[i]);
-        }
-    #else
-        //Other logging output here.
-    #endif
+void Logging::f(const char* tag, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    formatAndEmitLog(*this, tag, false, format, args);
+    va_end(args);
+}
 
-    this->storeLog(buff, size);
+void Logging::f(const char* tag, String string) {
+    this->f(tag, "%s", string.c_str());
+}
+
+void Logging::ln(const char* tag, String string) {
+    this->ln(tag, "%s", string.c_str());
+}
+
+void Logging::ln(const char* tag, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    formatAndEmitLog(*this, tag, true, format, args);
+    va_end(args);
 }
 
 String Logging::getLogs(){

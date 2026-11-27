@@ -44,11 +44,11 @@ function check(){
         </p>
         <p><b>_TXT_INIT_PSK_</b> ()
             <br/>
-            <input id='psk' name='psk' placeholder=' '>
+            <input id='psk' name='psk' type='password' placeholder=' '>
         </p>
         <p><b>_TXT_INIT_OTA_</b>
             <br/>
-            <input id='otapwd' name='otapwd' placeholder=' '>
+            <input id='otapwd' name='otapwd' type='password' placeholder=' '>
         </p>
         </p>
         <br/>
