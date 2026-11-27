@@ -27,6 +27,7 @@ void Logging::storeLog(char *log, size_t size) {
 
     memcpy(logBuffPTR + logBuffSize, log, sizeof(char) * size);
     logBuffSize += size;
+    logBuffPTR[logBuffSize] = '\0';
 }
 
 static void formatAndEmitLog(Logging &logger, const char *tag, bool addNewline, const char *format, va_list args) {
@@ -92,11 +93,15 @@ void Logging::ln(const char* tag, const char *format, ...) {
 }
 
 String Logging::getLogs(){
-    String logs = "";
-
-    for (int i = 0; i < logBuffSize; i++){
-        logs += (logBuffPTR)[i];
+    String logs;
+    if (logBuffSize == 0) {
+        return logs;
     }
+    if (!logs.reserve(logBuffSize + 1)) {
+        return String();
+    }
+    logBuffPTR[logBuffSize] = '\0';
+    logs = logBuffPTR;
     return logs;
 }
 

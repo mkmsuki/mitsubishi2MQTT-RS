@@ -115,12 +115,12 @@ float energy = 0; // kWh
 bool previousCMDisPower = true;
 
 // Local state
-StaticJsonDocument<JSON_OBJECT_SIZE(14)> rootInfo;
-// StaticJsonDocument<256>  rootInfo;
+StaticJsonDocument<512> rootInfo;
 
 // Web OTA & Security
 int uploaderror = 0;
 bool ota_enabled = false;
+unsigned long lastWifiConnectedMs = 0;
 const char *PASSWORD_MASK = "********";
 String session_token = "";
 unsigned long session_last_seen_ms = 0;
@@ -145,6 +145,7 @@ void handleSaveInit();
 void handleSaveWifi();
 void handleReboot();
 void handleNotFound();
+void handleLogin();
 void mqttConnect();
 void mqttCallback(char *topic, byte *payload, unsigned int length);
 bool connectWifi();
@@ -654,13 +655,24 @@ void saveUnitFeedback(bool beepEnabled, bool ledEnabled){
   saveUnit(useFahrenheit?"fah":"cel",  supportHeatMode?"all":"nht", String(update_int/1000), login_password, String(min_temp), String(max_temp), temp_step, beep?"1":"0", ledEnabled?"1":"0");
 }
 
+void registerTrackedHeaders()
+{
+  static const char *headerkeys[] = {"User-Agent", "Cookie", "Origin"};
+  server.collectHeaders(headerkeys, sizeof(headerkeys) / sizeof(headerkeys[0]));
+}
+
 // Initialize captive portal page
 void initCaptivePortal()
 {
   // Serial.println(F("Starting captive portal"));
+  registerTrackedHeaders();
   server.on("/", handleInitSetup);
   server.on("/save", handleSaveInit);
   server.on("/reboot", handleReboot);
+  if (login_password.length() > 0)
+  {
+    server.on("/login", handleLogin);
+  }
   server.onNotFound(handleNotFound);
   server.begin();
   captive = true;
@@ -668,6 +680,8 @@ void initCaptivePortal()
 
 void initMqtt()
 {
+  mqtt_client.setBufferSize(512);
+  mqtt_client.setSocketTimeout(3);
   mqtt_client.setServer(mqtt_server.c_str(), atoi(mqtt_port.c_str()));
   mqtt_client.setCallback(mqttCallback);
   mqtt_client.setKeepAlive(120);
@@ -722,6 +736,30 @@ bool loadMqtt()
   return true;
 }
 
+long readJsonIntOrDefault(const JsonDocument &doc, const char *key, long fallback)
+{
+  if (!doc.containsKey(key) || doc[key].isNull())
+  {
+    return fallback;
+  }
+  if (doc[key].is<long>() || doc[key].is<int>() || doc[key].is<unsigned long>())
+  {
+    return doc[key].as<long>();
+  }
+  const char *s = doc[key].as<const char *>();
+  if (s == nullptr || s[0] == '\0')
+  {
+    return fallback;
+  }
+  char *endPtr = nullptr;
+  long val = strtol(s, &endPtr, 10);
+  if (endPtr == s || *endPtr != '\0')
+  {
+    return fallback;
+  }
+  return val;
+}
+
 bool loadUnit()
 {
   DynamicJsonDocument doc(512);
@@ -733,15 +771,21 @@ bool loadUnit()
   String unit_tempUnit = doc["unit_tempUnit"] | "cel";
   if (unit_tempUnit == "fah")
     useFahrenheit = true;
-  min_temp = doc["min_temp"] | 16;
-  max_temp = doc["max_temp"] | 31;
+  long minVal = readJsonIntOrDefault(doc, "min_temp", 16);
+  long maxVal = readJsonIntOrDefault(doc, "max_temp", 31);
+  if (minVal < 10 || minVal > 35)
+    minVal = 16;
+  if (maxVal < minVal || maxVal > 40)
+    maxVal = 31;
+  min_temp = (uint8_t)minVal;
+  max_temp = (uint8_t)maxVal;
   temp_step = doc.containsKey("temp_step") && !doc["temp_step"].isNull() ? doc["temp_step"].as<String>() : "1";
-  uint32_t intervalSec = doc["update_int"] | 15;
+  long intervalSec = readJsonIntOrDefault(doc, "update_int", 15);
   if (intervalSec < 5 || intervalSec > 3600)
   {
     intervalSec = 15;
   }
-  update_int = intervalSec * 1000UL;
+  update_int = (uint32_t)intervalSec * 1000UL;
   // mode
   String supportMode = doc["support_mode"] | "all";
   if (supportMode == "nht")
@@ -827,6 +871,7 @@ boolean initWifi()
     connectWifiSuccess = wifi_config = connectWifi();
     if (connectWifiSuccess)
     {
+      lastWifiConnectedMs = millis();
       digitalWrite(LED_ACT, LED_OFF);
       return true;
     }
@@ -841,7 +886,7 @@ boolean initWifi()
 
   Log.ln(TAG, "Starting in AP mode");
   WiFi.mode(WIFI_AP);
-  wifi_timeout = millis() + WIFI_RETRY_INTERVAL_MS;
+  lastWifiConnectedMs = millis();
   WiFi.persistent(false); // fix crash esp32 https://github.com/espressif/arduino-esp32/issues/2025
   WiFi.softAPConfig(apIP, apIP, netMsk);
   if (!connectWifiSuccess && login_password.length() >= 8 && login_password.length() <= 63)
@@ -984,6 +1029,9 @@ void handleRoot()
 
 void handleInitSetup()
 {
+  if (!checkLogin())
+    return;
+
   String initSetupPage = FPSTR(html_init_setup);
   initSetupPage.replace("_TXT_INIT_TITLE_", FPSTR(txt_init_title));
   initSetupPage.replace("_TXT_INIT_HOST_", FPSTR(txt_wifi_hostname));
@@ -1943,24 +1991,39 @@ String hpGetAction(heatpumpStatus hpStatus, heatpumpSettings hpSettings)
 
 void calculateEnergy(heatpumpStatus currentStatus)
 {
-  static unsigned long lastUpdate = millis();
-  static float lastEnergySavedValue = 0;
+  static bool initialized = false;
+  static unsigned long lastCalcMs = 0;
+  static float lastEnergySavedValue = 0.0f;
   static unsigned long lastEnergySavedTime = 0;
 
-  int currentPower = currentStatus.power;
-  int secondSyncUpdate = (millis() - lastUpdate) / 1000;
-  float sectionEnergy = currentPower * (secondSyncUpdate / 3600.0); // Wh
-  energy += sectionEnergy / 1000;                                   // kWh
+  unsigned long now = millis();
+  if (!initialized)
+  {
+    lastCalcMs = now;
+    lastEnergySavedValue = energy;
+    lastEnergySavedTime = now;
+    initialized = true;
+    return;
+  }
 
-  if (energy - lastEnergySavedValue > ENERGY_SAVE_THRESHOLD && millis() - lastEnergySavedTime > (ENERGY_SAVE_INTERVAL * 60000))
+  int currentPower = currentStatus.power;
+  if (currentPower < 0 || currentPower > 25000)
+  {
+    currentPower = 0;
+  }
+  unsigned long elapsedMs = now - lastCalcMs;
+  lastCalcMs = now;
+  float deltaKwh = (currentPower * (elapsedMs / 3600000.0f)) / 1000.0f;
+  energy += deltaKwh;
+
+  if (fabsf(energy - lastEnergySavedValue) >= ENERGY_SAVE_THRESHOLD &&
+      (now - lastEnergySavedTime >= (ENERGY_SAVE_INTERVAL * 60000UL)))
   {
     Log.ln(TAG, "Save energy to SPIFFS");
     saveEnergy(energy);
-    lastEnergySavedTime = millis();
+    lastEnergySavedTime = now;
     lastEnergySavedValue = energy;
   }
-
-  lastUpdate = millis();
 }
 
 void hpStatusChanged(heatpumpStatus currentStatus)
@@ -2015,7 +2078,7 @@ void hpStatusChanged(heatpumpStatus currentStatus)
 
 void updateUnitSettings(){
     String mqttOutput;
-    StaticJsonDocument<32> doc;
+    StaticJsonDocument<64> doc;
     doc["led"] = ledEnabled?"ON":"OFF";
     doc["beep"] = beep?"ON":"OFF";
     serializeJson(doc,mqttOutput);
@@ -2041,7 +2104,7 @@ void hpPacketDebug(byte *packet, unsigned int length, const char *packetDirectio
       message += String(packet[idx], HEX) + " ";
     }
 
-    const size_t bufferSize = JSON_OBJECT_SIZE(10);
+    const size_t bufferSize = 256;
     StaticJsonDocument<bufferSize> root;
 
     root[packetDirection] = message;
@@ -2276,7 +2339,9 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
   }
   else
   {
-    mqtt_client.publish(ha_debug_topic.c_str(), strcat((char *)"heatpump: wrong mqtt topic: ", topic));
+    String wrongTopicMsg = F("heatpump: wrong mqtt topic: ");
+    wrongTopicMsg += topic;
+    mqtt_client.publish(ha_debug_topic.c_str(), wrongTopicMsg.c_str());
   }
 
   if (hvacControl){
@@ -2521,54 +2586,42 @@ void haConfig()
 
 void mqttConnect()
 {
-  // Loop until we're reconnected
-  int attempts = 0;
-  while (!mqtt_client.connected())
+  if (mqtt_client.connected())
   {
-    // Attempt to connect
-    mqtt_client.connect(mqtt_client_id.c_str(), mqtt_username.c_str(), mqtt_password.c_str(), ha_availability_topic.c_str(), 1, true, mqtt_payload_unavailable);
-    // If state < 0 (MQTT_CONNECTED) => network problem we retry 5 times and then waiting for MQTT_RETRY_INTERVAL_MS and retry reapeatly
-    if (mqtt_client.state() < MQTT_CONNECTED)
-    {
-      if (attempts == 5)
-      {
-        lastMqttRetry = millis();
-        return;
-      }
-      else
-      {
-        delay(10);
-        attempts++;
-      }
-    }
-    // If state > 0 (MQTT_CONNECTED) => config or server problem we stop retry
-    else if (mqtt_client.state() > MQTT_CONNECTED)
-    {
-      return;
-    }
-    // We are connected
-    else
-    {
-      mqtt_client.subscribe(ha_debug_set_topic.c_str());
-      mqtt_client.subscribe(ha_power_set_topic.c_str());
-      mqtt_client.subscribe(ha_mode_set_topic.c_str());
-      mqtt_client.subscribe(ha_fan_set_topic.c_str());
-      mqtt_client.subscribe(ha_temp_set_topic.c_str());
-      mqtt_client.subscribe(ha_vane_set_topic.c_str());
-      mqtt_client.subscribe(ha_wideVane_set_topic.c_str());
-      mqtt_client.subscribe(ha_remote_temp_set_topic.c_str());
-      mqtt_client.subscribe(ha_custom_packet.c_str());
-      mqtt_client.subscribe(ha_button_energy_set_topic.c_str());
-      mqtt_client.subscribe(ha_switch_unit_led_set_topic.c_str());
-      mqtt_client.subscribe(ha_switch_unit_beep_set_topic.c_str());
-      mqtt_client.publish(ha_availability_topic.c_str(), mqtt_payload_available, true); // publish status as available
-      if (others_haa)
-      {
-        haConfig();
-      }
-      updateUnitSettings();
-    }
+    return;
   }
+  lastMqttRetry = millis();
+#ifdef ESP32
+  esp_task_wdt_reset();
+#endif
+  bool connected = mqtt_client.connect(mqtt_client_id.c_str(), mqtt_username.c_str(), mqtt_password.c_str(), ha_availability_topic.c_str(), 1, true, mqtt_payload_unavailable);
+#ifdef ESP32
+  esp_task_wdt_reset();
+#endif
+  if (!connected)
+  {
+    Log.ln(TAG, "MQTT connect failed, state=" + String(mqtt_client.state()));
+    return;
+  }
+
+  mqtt_client.subscribe(ha_debug_set_topic.c_str());
+  mqtt_client.subscribe(ha_power_set_topic.c_str());
+  mqtt_client.subscribe(ha_mode_set_topic.c_str());
+  mqtt_client.subscribe(ha_fan_set_topic.c_str());
+  mqtt_client.subscribe(ha_temp_set_topic.c_str());
+  mqtt_client.subscribe(ha_vane_set_topic.c_str());
+  mqtt_client.subscribe(ha_wideVane_set_topic.c_str());
+  mqtt_client.subscribe(ha_remote_temp_set_topic.c_str());
+  mqtt_client.subscribe(ha_custom_packet.c_str());
+  mqtt_client.subscribe(ha_button_energy_set_topic.c_str());
+  mqtt_client.subscribe(ha_switch_unit_led_set_topic.c_str());
+  mqtt_client.subscribe(ha_switch_unit_beep_set_topic.c_str());
+  mqtt_client.publish(ha_availability_topic.c_str(), mqtt_payload_available, true); // publish status as available
+  if (others_haa)
+  {
+    haConfig();
+  }
+  updateUnitSettings();
 }
 
 bool connectWifi()
@@ -2590,12 +2643,10 @@ bool connectWifi()
 #endif
 
   WiFi.begin(ap_ssid.c_str(), ap_pwd.c_str());
-  wifi_timeout = millis() + 30000;
-  while (WiFi.status() != WL_CONNECTED && millis() < wifi_timeout)
+  unsigned long wifiConnectStart = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - wifiConnectStart < 30000UL))
   {
     Serial.write('.');
-    // Serial.print(WiFi.status());
-    //  wait 500ms, flashing the blue LED to indicate WiFi connecting...
     digitalWrite(LED_ACT, LED_ON);
     delay(250);
     digitalWrite(LED_ACT, LED_OFF);
@@ -2608,12 +2659,13 @@ bool connectWifi()
   }
   Log.ln(TAG, "Connected to " + ap_ssid);
   Log.ln(TAG, "Ready");
-  while (WiFi.localIP().toString() == "0.0.0.0" || WiFi.localIP().toString() == "")
+  unsigned long dhcpStart = millis();
+  while ((WiFi.localIP() == IPAddress(0, 0, 0, 0)) && (millis() - dhcpStart < 15000UL))
   {
     Serial.write('.');
     delay(500);
   }
-  if (WiFi.localIP().toString() == "0.0.0.0" || WiFi.localIP().toString() == "")
+  if (WiFi.localIP() == IPAddress(0, 0, 0, 0))
   {
     Log.ln(TAG, "Failed to get IP Address");
     return false;
@@ -2832,95 +2884,104 @@ void safeMode()
 
 void handleButton()
 {
-  if (millis() > 10000)
+  static bool bootGuardDone = false;
+  if (!bootGuardDone)
   {
-    unsigned long pressedTime = millis() - BTNPresedTime;
-    if (pressedTime > 15000 && btnPressed)
+    if (millis() < 10000UL)
+    {
+      return;
+    }
+    bootGuardDone = true;
+  }
+
+  if (btnPressed)
+  {
+    if (digitalRead(BTN_1) == HIGH)
+    {
+      btnPressed = false;
+    }
+    else if ((millis() - BTNPresedTime) > 15000UL)
     {
       btnAction = longLongPress;
     }
+  }
 
-    switch (btnAction)
+  switch (btnAction)
+  {
+  case (shortPress):
+    btnAction = noPress;
+    Log.ln(TAG, "Handle Short press");
+    if (hp.isConnected())
     {
-
-    case (shortPress):
-      Log.ln(TAG, "Handle Short press");
-      if (hp.isConnected())
+      digitalWrite(LED_ACT, LED_ON);
+      const char *pwr = hp.getPowerSetting();
+      if (pwr != nullptr && strcmp(pwr, "OFF") == 0)
       {
-        digitalWrite(LED_ACT, LED_ON);
-        if (hp.getPowerSetting() == "OFF")
-        {
-          hp.setPowerSetting("ON");
-        }
-        else
-        {
-          hp.setPowerSetting("OFF");
-        }
-        digitalWrite(LED_ACT, LED_OFF);
+        hp.setPowerSetting("ON");
       }
       else
       {
-        for (int i = 0; i < 4; i++)
-        {
-          digitalWrite(LED_ACT, LED_ON);
-          delay(200);
-          digitalWrite(LED_ACT, LED_OFF);
-          delay(200);
-        }
+        hp.setPowerSetting("OFF");
       }
-      btnAction = noPress;
-      break;
-
-    case (longPress):
-      Log.ln(TAG, "Handle Long press");
-      ESP.restart();
-      break;
-
-    case (longLongPress):
-      Log.ln(TAG, "Handle Long Long press");
-      wifiFactoryReset();
-      delay(1000);
-      ESP.restart();
-      break;
+      digitalWrite(LED_ACT, LED_OFF);
     }
+    else
+    {
+      for (int i = 0; i < 4; i++)
+      {
+        digitalWrite(LED_ACT, LED_ON);
+        delay(200);
+        digitalWrite(LED_ACT, LED_OFF);
+        delay(200);
+      }
+    }
+    break;
+
+  case (longPress):
+    btnAction = noPress;
+    Log.ln(TAG, "Handle Long press");
+    ESP.restart();
+    break;
+
+  case (longLongPress):
+    btnAction = noPress;
+    Log.ln(TAG, "Handle Long Long press");
+    wifiFactoryReset();
+    delay(1000);
+    ESP.restart();
+    break;
+
+  default:
+    break;
   }
 }
 
 void IRAM_ATTR InterruptBTN()
 {
-
-  if (millis() < 10000)
+  unsigned long now = millis();
+  if (now < 10000UL)
   {
+    btnPressed = false;
     return;
   }
 
-  btnPressed = !btnPressed;
-
-  if (btnPressed)
+  bool isLow = (digitalRead(BTN_1) == LOW);
+  if (isLow && !btnPressed)
   {
-    Log.ln(TAG, "Pressed");
-    BTNPresedTime = millis();
+    btnPressed = true;
+    BTNPresedTime = now;
   }
-  else
+  else if (!isLow && btnPressed)
   {
-    Log.ln(TAG, "Released");
-    unsigned long pressedTime = millis() - BTNPresedTime;
-    // digitalWrite(LED_ACT,0);
-    if (pressedTime > 50 && pressedTime < 500)
+    btnPressed = false;
+    unsigned long pressedTime = now - BTNPresedTime;
+    if (pressedTime > 50UL && pressedTime < 500UL)
     {
       btnAction = shortPress;
     }
-    else if (pressedTime > 5000 && pressedTime <= 15000)
+    else if (pressedTime > 5000UL && pressedTime <= 15000UL)
     {
       btnAction = longPress;
-    }
-    else if (pressedTime > 15000)
-    {
-      btnAction = longLongPress;
-    }
-    else
-    {
-      btnAction = noPress;
     }
   }
 }
@@ -3055,10 +3116,7 @@ void setup()
     server.on("/logging", handleLogging);
     server.on("/api/logs", handleAPILogs);
     server.onNotFound(handleNotFound);
-    const char *headerkeys[] = {"User-Agent", "Cookie", "Origin"};
-    size_t headerkeyssize = sizeof(headerkeys) / sizeof(char *);
-    // ask server to track these headers
-    server.collectHeaders(headerkeys, headerkeyssize);
+    registerTrackedHeaders();
     if (login_password.length() > 0)
     {
       server.on("/login", handleLogin);
@@ -3148,6 +3206,7 @@ void setup()
     initCaptivePortal();
   }
   initOTA();
+  lastWifiConnectedMs = millis();
 
 #ifdef ESP32
   Log.ln(TAG, "---Setup completed---");
@@ -3172,12 +3231,13 @@ void loop()
 #endif
 
   // reset board to attempt to connect to wifi again if in ap mode or wifi dropped out and time limit passed
-  if (WiFi.getMode() == WIFI_STA and WiFi.status() == WL_CONNECTED)
+  if (WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED)
   {
-    wifi_timeout = millis() + WIFI_RETRY_INTERVAL_MS;
+    lastWifiConnectedMs = millis();
   }
-  else if (wifi_config_exists and millis() > wifi_timeout)
+  else if (wifi_config_exists && (millis() - lastWifiConnectedMs >= WIFI_RETRY_INTERVAL_MS))
   {
+    Log.ln(TAG, "WiFi reconnect timeout reached, restarting...");
     ESP.restart();
   }
 
@@ -3191,15 +3251,21 @@ void loop()
       digitalWrite(LED_PWR, millis() / 1000 %2);
       #endif
       // Use exponential backoff for retries, where each retry is double the length of the previous one.
-      unsigned long timeNextSync = (1 << hpConnectionRetries) * HP_RETRY_INTERVAL_MS + lastHpSync;
-      if (((millis() > timeNextSync) or lastHpSync == 0))
+      unsigned long retryDelayMs = (1UL << hpConnectionRetries) * HP_RETRY_INTERVAL_MS;
+      if (lastHpSync == 0 || (millis() - lastHpSync >= retryDelayMs))
       {
         lastHpSync = millis();
         // If we've retried more than the max number of tries, keep retrying at that fixed interval, which is several minutes.
         hpConnectionRetries = min(hpConnectionRetries + 1u, HP_MAX_RETRIES);
         hpConnectionTotalRetries++;
         Log.ln(TAG, "HVAC is NOT connected, connecting...");
+      #ifdef ESP32
+        esp_task_wdt_reset();
+      #endif
         hp.sync();
+      #ifdef ESP32
+        esp_task_wdt_reset();
+      #endif
         if (hp.isConnected())
         {
           Log.ln(TAG, "HVAC connected!");
@@ -3235,20 +3301,15 @@ void loop()
 
     if (mqtt_config)
     {
-      // MQTT failed retry to connect
-      if (mqtt_client.state() < MQTT_CONNECTED)
+      if (!mqtt_client.connected())
       {
         mqttOK = false;
-
-        if ((millis() - lastMqttRetry > MQTT_RETRY_INTERVAL_MS) or lastMqttRetry == 0)
+        unsigned long retryInterval = (mqtt_client.state() > MQTT_CONNECTED) ? 30000UL : 5000UL;
+        if (lastMqttRetry == 0 || (millis() - lastMqttRetry >= retryInterval))
         {
           mqttConnect();
         }
       }
-      // MQTT config problem on MQTT do nothing
-      else if (mqtt_client.state() > MQTT_CONNECTED)
-        return;
-      // MQTT connected send status
       else
       {
         mqttOK = true;
