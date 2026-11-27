@@ -174,8 +174,13 @@ bool HeatPump::connect(HardwareSerial *serial, int bitrate, int rx, int tx)
   Serial.printf("Connecting at baud rate %d\n", bitrate);
   if (rx >= 0 && tx >= 0)
   {
+    this->rxPin = rx;
+    this->txPin = tx;
+  }
+  if (this->rxPin >= 0 && this->txPin >= 0)
+  {
     #if defined(ESP32)
-    _HardSerial->begin(bitrate, SERIAL_8E1, rx, tx);
+    _HardSerial->begin(bitrate, SERIAL_8E1, this->rxPin, this->txPin);
     #else
     _HardSerial->begin(bitrate, SERIAL_8E1);
     #endif
@@ -204,7 +209,7 @@ bool HeatPump::connect(HardwareSerial *serial, int bitrate, int rx, int tx)
   
   if (packetType != RCVD_PKT_CONNECT_SUCCESS && bitrate == 2400)
   {
-    return connect(serial, 9600);
+    return connect(serial, 9600, this->rxPin, this->txPin);
   }
   return packetType == RCVD_PKT_CONNECT_SUCCESS;
 
@@ -579,22 +584,30 @@ void HeatPump::sendCustomPacket(byte data[], int packetLength)
     delay(10);
   }
 
-  packetLength += 2;                                                      // +2 for first header byte and checksum
-  packetLength = (packetLength > PACKET_LEN) ? PACKET_LEN : packetLength; // ensure we are not exceeding PACKET_LEN
-  byte packet[packetLength];
+  int dataLen = packetLength;
+  if (dataLen < 0)
+  {
+    dataLen = 0;
+  }
+  if (dataLen > (PACKET_LEN - 2))
+  {
+    dataLen = PACKET_LEN - 2; // ensure we are not exceeding PACKET_LEN
+  }
+  int totalLen = dataLen + 2; // +2 for first header byte and checksum
+  byte packet[PACKET_LEN] = {};
   packet[0] = HEADER[0]; // add first header byte
 
   // add data
-  for (int i = 0; i < packetLength; i++)
+  for (int i = 0; i < dataLen; i++)
   {
-    packet[(i + 1)] = data[i];
+    packet[i + 1] = data[i];
   }
 
   // add checksum
-  byte chkSum = checkSum(packet, (packetLength - 1));
-  packet[(packetLength - 1)] = chkSum;
+  byte chkSum = checkSum(packet, totalLen - 1);
+  packet[totalLen - 1] = chkSum;
 
-  writePacket(packet, packetLength);
+  writePacket(packet, totalLen);
 }
 
 // Private Methods //////////////////////////////////////////////////////////////
@@ -1094,6 +1107,7 @@ int HeatPump::readPacket(bool waitForPacket)
         {
           currentStatus.operating = receivedStatus.operating;
           currentStatus.compressorFrequency = receivedStatus.compressorFrequency;
+          currentStatus.power = receivedStatus.power;
           statusChangedCallback(currentStatus);
         }
         else

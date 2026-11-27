@@ -216,6 +216,8 @@ class HeatPump
     #else
       HardwareSerial * _HardSerial {nullptr};
     #endif
+    int rxPin = -1;
+    int txPin = -1;
 
     unsigned long lastSend;
     unsigned long lastSendUpdate;
